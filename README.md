@@ -1,595 +1,330 @@
 # knob-senses
 
-**Soft-sensor com ML para comparação, barateamento e diagnósticos em usinas fotovoltaicas.**
+Projeto de estimação contemporânea da potência ativa em corrente alternada (PCA)
+de inversores fotovoltaicos a partir de irradiância no plano dos módulos,
+temperatura ambiente e temperatura estimada do módulo. A estimativa usa as
+variáveis do mesmo intervalo e não depende da série de potência. O modelo
+escolhido, um MLP de 1 h quantizado para `int8`, roda no ESP32-S3 com TensorFlow
+Lite Micro. O ensaio cobre três inversores e lacunas artificiais de 6 h a 10 d.
 
-Em vez de medir a potência CA do inversor com instrumentação dedicada, o projeto **estima**
-`PCA` (kW CA) a partir de variáveis meteorológicas e de geometria solar — e olha a usina pela
-diferença entre o estimado e o medido. A inferência roda em um **ESP32-S3**, com dois caminhos
-de modelo no mesmo dataset, escolhidos pelo **env** do PlatformIO:
+## Resultados principais
 
-| | Random Forest (emlearn) | MLP (Keras / Edge Impulse) |
-|---|---|---|
-| notebook de treino | `utils/treino_random_forest.ipynb` | `utils/treino_mlp.ipynb` + Studio |
-| biblioteca | `lib/knob-senses-rf/` | `lib/knob-senses/` (deploy **v9**) |
-| env do firmware | `pio run -e rf` | `-e mlp` |
-| estado atual | lib gerada; MAE **0,0681 kW** · R² **0,9688** | modelo local; MAE **0,0604 kW** · R² **0,9770** |
-
----
-
-## Contexto — para que serve
-
-| uso | como o projeto atende |
+| Etapa | Resultado |
 |---|---|
-| **Comparação** | o mesmo dataset e o mesmo split comparam os dois modelos (Random Forest × MLP). O teste é **2025 de `ifpee1`**; as cópias `data/splits/test/{inversor}.csv` permitem comparar as três usinas no mesmo ano. O servidor de teste fecha a conta `real × pred × err` |
-| **Barateamento** | a instrumentação por usina cai para sensores meteorológicos/geométricos + um ESP32-S3: acompanhar a geração de cada inversor deixa de exigir medidor de potência AC e telemetria dedicada |
-| **Diagnóstico** | desvio sistemático entre estimado e medido é o sinal de falha (sujeira, sombreamento, degradação). A análise de eficiência (`utils/dataset_analysis.ipynb`, `PCA/ghit` por mês) mostra a perda a partir de 2024 contra a média de 2021–2023 |
+| Base | 410 451 registros brutos; 401 087 retidos após os filtros |
+| MLP 1 h, teste de 2025 em E1 | MAE 0,0543 kW; RMSE 0,0688 kW; R² 0,9807; viés +0,0028 kW |
+| RF 1 h, mesmo teste | MAE 0,0664 kW; RMSE 0,0835 kW; R² 0,9717; viés +0,0022 kW |
+| Regressão linear 1 h, sem correção | MAE 0,1168 kW; R² 0,9048 |
+| Regressão linear calibrada, 1 h | MAE 0,0802 kW; o MLP reduz o MAE em 32,3% |
+| MLP embarcado `int8`, três inversores | 12 126 registros; MAE 0,0584 kW; RMSE 0,0765 kW; R² 0,9757; viés +0,0145 kW |
+| Por inversor | E1 0,0548 kW; E2 0,0629 kW; E3 0,0576 kW |
+| Arquivo quantizado | 19,27 KiB contra 44,86 KiB em ponto flutuante, cerca de 57% menor |
+| Inferência média | 991,9 µs bruta; 980,3 µs sem aquecimento |
+| Lacunas artificiais | 551 observações; MAE 0,0555 kW dentro e 0,0586 kW fora |
+| Interpolação linear | MAE 0,6008 kW nas mesmas lacunas |
 
-O `data/raw/` tem **6 usinas** (`ifpec1-3`, `ifpee1-3`), mas o `dataset_prep.ipynb` seleciona
-apenas `ifpee*.csv` — **3 usinas**. `ifpee1` é a única com histórico longo (**2021–2025**);
-`ifpee2` e `ifpee3` só têm **2024–2025**. Treino e validação usam apenas `ifpee1`; o teste é o
-último ano (2025) de `ifpee1`, e as cópias por inversor repetem 2025 das três usinas.
+Os valores offline de MLP e RF vêm da avaliação de 2025 em E1; o MLP de 1 h
+aparece antes da limitação física final, e a comparação pareada aplica o clip.
+As métricas usadas são MAE, RMSE, R², viés e P90. O MAPE existe no servidor,
+mas não é usado nos resultados.
 
-A série é **só diurna** (filtro `angzen <= 80` na origem). `PCA == 0` é **sentinela de
-faltante, não medição**: o prep preenche os nulos com `0` antes dos filtros, e o que sobra de
-zero é tratado como label inválido pelo servidor de teste.
-
----
-
-## 1. A cadeia
+## Estrutura do repositório
 
 ```
-data/raw/ifpee*_*.csv                 5 min, só diurno (filtro angzen <= 80 na origem)
-        │
-        │  utils/dataset_prep.ipynb     filtros + downsample 1 h + split, num notebook só
-        ▼
-data/splits/train.csv                 14 089 linhas  (ifpee1, 2021-01-04..2024-06-30)
-data/splits/calibration.csv            2 023 linhas  (ifpee1, 2024H2; calibração do viés)
-data/splits/test.csv                   4 039 linhas  (ifpee1, 2025)
-data/splits/test/{inversor}.csv        cópia de 2025 por inversor (ifpee1/2/3)
-        │
-        │  models/src/ (common, rf, mlp: contrato, dados, métricas, geração e
-        │              verificação da lib C, servidor de teste)
-        │
-        ├─ utils/treino_random_forest.ipynb ──► lib/knob-senses-rf/   (regenera a lib C)
-        └─ utils/treino_mlp.ipynb           ──► dist/modelo.keras
-                                                └─► Edge Impulse Studio ──► lib/knob-senses/
-        │
-        ▼
-src/main.cpp (ESP32-S3)  ◄── CDC serial (COM29) ──  utils/model_teste.ipynb (servidor de teste)
+docs/figuras/  figuras dos resultados
+notebooks/     preparação, análise, treino, ensaio e análise do ensaio
+models/src/    contrato, dados, métricas, servidor e modelos (RF e MLP)
+src/           firmware do ESP32-S3 e wrappers dos modelos
+include/       headers dos modelos
+lib/           bibliotecas geradas (RF), TFLite Micro e Edge Impulse legado
+data/raw/      CSVs brutos por estação e ano
+data/splits/   treino, calibração e teste, com a coluna freq
+dist/          artefatos treinados e quantizados por granularidade
+results/       tabelas, gráficos e logs do ensaio
+utils/         scripts de exportação, quantização, geração e verificação
+platformio.ini ambientes rf, mlp-tflite e mlp-ei
 ```
 
-> `data/processed/` **não é mais produzido** — o prep antigo que gerava um CSV por estação foi
-> substituído pelo pipeline que escreve direto em `data/splits/`. A pasta `data/splited/`
-> existe vazia no repositório antigo; não é usada. `data/modelo_exportado/` também é resíduo
-> de uma execução antiga do MLP; o destino atual é `dist/`.
+## Começando
 
-### Ambientes Python
+### Ambiente Python
 
-| venv | Python | tem | para quê |
-|---|---|---|---|
-| `.venv` | 3.13.13 | pandas 3.1.0, scikit-learn, statsmodels, emlearn 0.23.2, TensorFlow 2.21.0, Keras 3.15.1, nbconvert | prep, análise, treino e exportação |
+Há um único `.venv`, com Python 3.13.13, TensorFlow 2.21 e Keras 3.15. O Python
+do PATH é o embutido do ESP-IDF, então não use `python` diretamente para os
+notebooks.
 
-Não há mais `.venv-tf`: o TensorFlow/Keras está no `.venv` principal. O kernelspec
-`knob-senses` aponta para `<raiz>/.venv/Scripts/python.exe`; o kernelspec `knob-senses-tf`
-ficou registrado no Jupyter apontando para um `.venv-tf` que não existe — **use o kernel
-`knob-senses`**.
+```bash
+.venv/Scripts/python.exe -m pip install -e .
+```
 
-O `python` do PATH é o embutido do ESP-IDF — não use para os notebooks. Os notebooks declaram
-o kernelspec `python3`, cujo `argv[0]` é `"python"` sem caminho absoluto (resolve pelo PATH e
-cai no Python do ESP-IDF). Para executá-los de linha de comando, passe o kernel explícito:
+O `pyproject.toml` usa hatchling e uma única distribuição (`knob-sense-models`)
+com os módulos `common`, `rf` e `mlp`. Não use `uv sync`: ele recria o ambiente
+e derruba as dependências instaladas.
+
+Os notebooks declaram o kernel `python3`, que resolve pelo PATH e pode cair no
+Python do ESP-IDF. Para executar pela linha de comando, passe o kernel
+explicitamente:
 
 ```bash
 .venv/Scripts/python.exe -m jupyter nbconvert --to notebook --execute --inplace \
-  --ExecutePreprocessor.kernel_name=knob-senses utils/dataset_prep.ipynb
+  --ExecutePreprocessor.kernel_name=knob-senses notebooks/dataset_prep.ipynb
 ```
 
-Os módulos Python vivem em `models/src/{common,rf,mlp}/` e são instalados **editáveis** no
-`.venv`:
+### Firmware
 
 ```bash
-uv pip install -e . --python .venv/Scripts/python.exe
+pio run -e mlp-tflite -t upload   # caminho principal (MLP int8, TFLite Micro)
+pio run -e rf -t upload           # Random Forest com emlearn
+pio run -e mlp-ei -t upload       # legado: Edge Impulse
+pio device monitor
 ```
 
-O `pyproject.toml` usa **hatchling** e uma única distribuição (`knob-sense-models`) com quatro
-módulos top-level. `uv_build` não serve: ele exige `src/<nome_do_projeto>/` e não empacota
-vários módulos top-level. Todas as dependências (TensorFlow/Keras, matplotlib, statsmodels,
-emlearn, setuptools) estão no bloco `dependencies` — não há extras. O `setuptools` entra por
-causa do emlearn 0.23.2, que ainda importa `distutils` no Python ≥ 3.12.
+O upload e o monitor usam a UART/CH343 em `COM28`; o ensaio usa a CDC do USB
+nativo em `COM29`. Feche o OpenOCD antes do ensaio, porque a porta CDC não
+admite duas aberturas.
 
-Os notebooks **também** põem `models/src` no `sys.path` na primeira célula; o editable é o
-caminho suportado, mas o import funciona sem ele quando o notebook roda de `utils/`.
+## Dados
 
-> ⚠️ **Não use `uv sync`.** Ele recria o `.venv` e derruba as dependências instaladas. O jeito
-> certo de instalar é o `uv pip install -e .` acima.
+### Base
 
----
+- `data/raw/ifpee*.csv`: nove arquivos de 5 min, apenas período diurno (ângulo
+  zenital ≤ 80° na origem). `ifpee1` tem 2021 a 2025; `ifpee2` e `ifpee3`,
+  2024 e 2025.
+- Total bruto: 410 451 registros. Após remover 76 sem PCA e aplicar os filtros,
+  restam 401 087.
+- Filtros: apagão (PCA nula com `ghit > 50`), irradiância baixa (`ghit < 5`),
+  temperatura ambiente ≥ 50 °C e saturação (`PCA ≥ 2 kW`). A saturação é
+  excluída, não ceifada.
+- Zeros remanescentes com `5 ≤ ghit ≤ 50 W/m²` são observações válidas. No
+  ensaio embarcado, as nove referências de potência nula participam de todas as
+  métricas reportadas.
 
-## 2. Pipeline de dados
+### Preparação e partição
 
-### `dataset_prep.ipynb` — trata, agrega e separa
+`notebooks/dataset_prep.ipynb` reúne os CSVs, aplica os filtros, agrega por média
+nas quatro resoluções e grava os splits. A média diária usa apenas as
+observações diurnas existentes, não um intervalo contínuo de 24 h.
 
-O prep e o split moram no **mesmo notebook** (o antigo `dataset_split.ipynb` foi incorporado).
+`data/splits/{train,calibration,test}.csv` empilham as quatro frequências,
+identificadas pela coluna `freq`. Os arquivos `data/splits/test/{inversor}.csv`
+repetem 2025 de cada usina.
 
-- Junta os arquivos `data/raw/ifpee*.csv` (9 arquivos: `ifpee1` 2021–2025, `ifpee2/3`
-  2024–2025; 410 451 linhas brutas).
-- Descarta `condicao`, `velocidade_vento` e `timestamp`; descarta linhas com `PCA` nulo.
-- Filtra, antes de agregar:
-  - **outage** — `(PCA == 0) & (ghit > 50)`;
-  - **saturação** — `PCA > 2,0` vira 2,0 kW (não é removido; a média do bin reflete o clipping);
-  - **baixa irradiância** — `ghit < 5`;
-  - **temperatura alta** — `temperatura_ambiente >= 50`.
-- **Downsample para 1 h** com regras explícitas:
-  - `PCA: mean` e `ghit: mean` — **potência média (kW)** e irradiância média (W/m²); o alvo
-    não é a soma horária;
-  - `ioeff`, `jacques`, `kc`, `kt`, `pvsyst_cell`, `sandia`, `sandia_cell`,
-    `temperatura_ambiente`: `mean` (temperaturas e índices são intensivos).
-  O downsample descarta linhas com `NaN` e agrega; depois os zeros (`PCA < 0,001`) saem
-  (são 150 zeros no pool horário de 36 211 linhas). O Box-Cox exige alvo positivo.
-- **Split temporal**, sem embaralhar:
-  - `train` = 2021 até 2024-06-30 (2024H1);
-  - `calibration` = 2024H2 (2024-07-01..2024-12-31), a janela onde o viés é medido;
-  - `test` = 2025 (último ano de `ifpee1`).
-- Saída: `data/splits/{train,calibration,test}.csv` + `data/splits/test/{inversor}.csv`
-  (2025 de cada usina).
+| split | 5 min | 10 min | 1 h | 1 d | total |
+|---|---:|---:|---:|---:|---:|
+| treino (E1, 2021 a jun/2024) | 156 440 | 79 065 | 14 133 | 1 250 | 250 888 |
+| calibração (E1, 2024H2) | 22 533 | 11 366 | 2 033 | 182 | 36 114 |
+| teste (2025) | 44 911 | 22 637 | 4 042 | 354 | 71 944 |
 
-O CSV de split tem **12 colunas**:
+A partição é cronológica, sem embaralhamento. E1 é usado no treino e na
+calibração; E2 e E3 não participam do treino nem da calibração, e o ensaio
+embarcado usa o teste de 2025 das três usinas. A granularidade do ensaio é 1 h:
+4 042 pares por inversor e 12 126 no total.
 
-```
-inversor, datetime, PCA,
-ghit, ioeff, jacques, kc, kt, pvsyst_cell, sandia, sandia_cell, temperatura_ambiente
-```
+O CSV tem as colunas `inversor, datetime, PCA, ghit, ioeff, jacques, kc, kt,
+pvsyst_cell, sandia, sandia_cell, temp_amb, freq`. O contrato usa apenas
+`temp_amb`, `ghit` e `jacques`, nessa ordem, e o alvo `PCA`. Não há lag nem
+coluna derivada da série de potência.
 
-O treino usa apenas as **3 features do contrato** (`temperatura_ambiente`, `ghit`, `jacques`);
-as demais ficam disponíveis para análise. **Não há lag**: o split não cria `PCA_lag1` nem
-colunas sintéticas; o alvo é o `PCA` da mesma hora.
+### Análise
 
-### `dataset_analysis.ipynb` — EDA
+`notebooks/dataset_analysis.ipynb` faz a análise exploratória, incluindo a razão
+`PCA/ghit` por mês para o diagnóstico de degradação.
+`notebooks/analise_ensaio.ipynb` gera a análise final do ensaio e as figuras
+usadas nos resultados.
 
-Não participa do pipeline de treino. Serve para inspecionar a série, a distribuição por hora
-do dia, os buracos de leitura e a eficiência `PCA/ghit` por mês (o diagnóstico de degradação).
+## Modelos
 
----
-
-## 3. Os dois caminhos de modelo
-
-Cada modelo tem um **env do PlatformIO** (`platformio.ini`), e cada env compila só o seu (ver
-§4):
-
-| | **Random Forest** | **MLP — Keras / Edge Impulse** |
-|---|---|---|
-| env | `pio run -e rf` | `-e mlp` |
-| features | 3 · `temperatura_ambiente, ghit, jacques` | 3 · mesma ordem no modelo local |
-| normalização | **z-score dentro da lib** (constantes de `normalizacao.json`) | **min-max** ajustado no treino; o impulso v9 do Studio tem **standard scaler próprio** |
-| custo (ESP32-S3) | ~2 KB estimados (188 nós; medir no objeto), 0 de RAM | arena TFLite de **2 732 bytes** |
-| métrica (teste 2025) | MAE **0,0681 kW** · RMSE **0,0876 kW** · R² **0,9688** · viés **+0,0079 kW** | MAE **0,0604 kW** · RMSE **0,0753 kW** · R² **0,9770** · viés **+0,0032 kW** |
-| ordem dos eixos | `KNOB_RF_ORDEM` em `lib/knob-senses-rf/src/knob_senses_rf.h` | `EI_CLASSIFIER_FUSION_AXES_STRING` |
-
-A linha de base (prever a média do treino) tem MAE **0,4291 kW** e R² ≈ **0** no mesmo teste;
-é o número a bater para dizer que o modelo aprendeu algo.
-
-> ⚠️ **Os contratos são diferentes — conjuntos, ordem e normalização.** A ordem errada **não
-> dá erro**: dá previsão errada em silêncio. O `server.check_axis_order()` existe para conferir
-> `AXES` contra a `normalizacao.json` da lib do RF, mas **o notebook atual não o chama** —
-> rode-o à mão antes de transmitir. O firmware, para o RF, entrega o que recebeu
-> **sem reordenar**. O caminho MLP não é coberto por esse check: o impulso v9 tem outra ordem
-> e outro scaler (ver §6).
-
-O contrato vive **num lugar só**: `models/src/common/contract.py`.
+O contrato fica em `models/src/common/contract.py`:
 
 ```python
-RF_FEATURES = ("temperatura_ambiente", "ghit", "jacques")   # ordem de entrada
+RF_FEATURES = ("temp_amb", "ghit", "jacques")
 TARGET = "PCA"
 INDEX = "datetime"
 SEED = 42
 TRAIN_INVERSOR = "ifpee1"
+GRANULARIDADES = ("5min", "10min", "1h", "1D")
 ```
-
-`RF_FEATURES` é a ordem que o modelo e o servidor usam. Não há lag. Os **limites de
-sanidade** e o **clip do alvo** são dinâmicos:
-
-- `data.dataset_limits()` usa `data/processed` se ele existir; como hoje não existe, agrega
-  `data/raw` no mesmo passo do split (`downsample`) e calcula a faixa;
-- `data.target_limits()` usa **sempre o treino** (nunca calibração/teste) e aplica 5% de folga;
-  é a faixa observada, para inspeção;
-- o **clip de saída** usa `data.physical_target_limits()` = `[0, 2]` kW: potência CA não
-  negativa e saturação do inversor.
-
-O split temporal (`train`/`calibration`/`test`) é definido no `dataset_prep.ipynb`; o prep é a
-fonte da verdade dos cortes.
 
 ### Random Forest
 
-`utils/treino_random_forest.ipynb` faz a varredura de tamanho, escolhe a configuração, treina
-a floresta final e **gera a lib C** (`lib/knob-senses-rf/src/`) via `models/src/rf/core.py`.
-A escolha atual é a **melhor entre as 2 maiores R² na calibração, com desempate pelo menor
-tempo**: **6 árvores / folha 400**, 188 nós. No teste 2025: **MAE 0,0681 kW · R² 0,9688**.
-O header gerado declara a mesma configuração e o clip físico `[0, 2]` kW.
+`notebooks/treino_random_forest.ipynb` avalia 14 configurações por granularidade,
+seleciona entre as duas melhores por R² na calibração de 2024H2 a de menor tempo
+de inferência e gera a biblioteca C em `lib/knob-senses-rf/` com emlearn. A
+configuração selecionada varia com a resolução; a lista completa está em
+`results/treino_rf/configs_rf.md`.
 
-O custo real de flash/RAM sai da célula xtensa; neste ambiente o toolchain não está instalado,
-então a medição foi pulada. O template da lib não fixa mais um tamanho de flash — meça no
-objeto com o PlatformIO.
+A biblioteca recebe grandeza bruta, normaliza internamente por z-score e devolve
+kW já limitado à faixa física `[0, 2]`. A verificação nativa compara o C gerado
+com o sklearn em `models/src/common/verify.py`.
 
-O que a lib garante:
+### MLP
 
-- recebe **grandeza bruta** (nunca z-score) e normaliza internamente;
-- devolve kW já ceifado na faixa física `[0, 2]` kW;
-- é gerada como **código** (`emlearn method='inline'`), não como tabela em RAM.
+`notebooks/treino_mlp.ipynb` treina a rede local e exporta os artefatos em
+`dist/<freq>/`: `modelo.keras`, `modelo.tflite`, `modelo_quantizado.tflite`,
+`normalizacao.json` e `transformacao_alvo.json`.
 
-A verificação é dupla: `models/src/common/verify.py` compila o `knob_senses_rf.cpp` **da
-entrega** com o g++ do host e compara com o sklearn; depois compila com o xtensa e mede
-flash/RAM. O conferidor nativo fica em `data/modelo_rf/` (scratch gitignored).
+- Entrada: 3 features, min-max ajustado apenas no treino.
+- Alvo: PCA média em kW, com Box-Cox ajustado no treino e inversa no
+  pós-processamento.
+- Arquitetura: `Dense(128) → Dense(64) → Dense(32)`, ReLU, dropout 0,1, saída
+  linear.
+- Loss: Huber; parada antecipada monitorando `val_mae`; `ReduceLROnPlateau`.
+- Hiperparâmetros por granularidade no notebook de treino.
 
-### MLP — Keras
+O MLP de 1 h é o modelo do ensaio. Ele foi quantizado para `int8` com TensorFlow
+Lite Micro e executado no ESP32-S3. O caminho `mlp-tflite` usa
+`lib/knob-mlp-tflite` e o runtime `esp-tflite-micro`/`esp-nn` em `tools/`.
 
-`utils/treino_mlp.ipynb` treina a rede local e salva o checkpoint. O módulo
-`models/src/mlp/core.py` só exporta — **não prepara dados nem treina**.
+### Comparação em 1 h
 
-- Entrada: 3 features, **min-max ajustado somente no treino** (fórmula no notebook).
-- Alvo: **potência média em kW**; **Box-Cox** ajustado só no treino (λ ≈ 0,653). A inversa
-  para kW, o clip físico `[0, 2]` e o offset de calibração (2024H2) ficam no
-  pós-processamento, em `dist/transformacao_alvo.json`.
-- Arquitetura: `Dense(128) → Dense(64) → Dense(32)`, GELU, dropout 0,1, saída linear; bias
-  inicializado com a média do alvo transformado.
-- Loss: **Huber**; `HUBER_DELTA = 0,25 × IQR` do alvo Box-Cox.
-- Callbacks: `EarlyStopping(monitor="val_mae", restore_best_weights=True)` e
-  `ReduceLROnPlateau(factor=0.5, patience=8, min_lr=1e-8)`.
-- Hiperparâmetros por granularidade, detectada por `data.infer_freq` (menor passo positivo):
-
-| granularidade | epochs | batch | paciência | learning rate |
+| Modelo | MAE (kW) | RMSE (kW) | R² | Viés (kW) |
 |---|---:|---:|---:|---:|
-| 1 d | 500 | 32 | 60 | 1e-3 |
-| **1 h** (atual) | **300** | **64** | **40** | **5e-4** |
-| 5 min | 400 | 512 | 60 | 3e-4 |
+| Regressão linear, sem correção | 0,1168 | 0,1531 | 0,9048 | +0,1140 |
+| Random Forest | 0,0664 | 0,0835 | 0,9717 | +0,0022 |
+| MLP | **0,0543** | **0,0688** | **0,9807** | +0,0028 |
+| Regressão linear calibrada | 0,0802 | 0,1022 | n/d | n/d |
 
-Resultado atual no teste: **MAE 0,0604 kW · RMSE 0,0753 kW · R² 0,9770 · viés +0,0032 kW**.
+Os valores de MLP e RF são da avaliação offline; o MLP de 1 h aparece antes da
+limitação física final, e a comparação pareada aplica o clip. A linha calibrada
+vem da avaliação com correção de viés e não reporta R² nem viés. O MLP tem MAE
+cerca de 18% menor que o RF e 32,3% menor que a regressão linear calibrada. A
+tabela completa das quatro resoluções está em `results/treino_mlp/metricas_mlp.md`
+e `results/treino_rf/metricas_rf.md`.
 
-O notebook salva `paths.EXPORT_MLP / "modelo.keras"` — hoje `dist/modelo.keras` — e o
-`transformacao_alvo.json` com λ, clip, offset e a ordem do pós-processamento. Antes de avaliar
-no teste, recarrega o `.keras` e confere que as predições são idênticas.
+### Ensaio embarcado
 
-O export para o Edge Impulse é feito por `mlp.export(modelo, amostras, minimo, maximo, ...)`
-(SavedModel batch 1, zip, `.tflite`, amostra `.npy` e `normalizacao.json` com o min-max do
-treino). **Não há célula chamando o export no notebook hoje.** O min-max do modelo local não é
-o mesmo scaler do impulso v9 já embarcado (ver §6).
+O ensaio levou o MLP de 1 h quantizado para `int8` ao ESP32-S3. No conjunto
+pareado de 4 042 pares de E1, o MAE passou de 0,054260 kW em ponto flutuante para
+0,054795 kW após a quantização no computador e 0,054815 kW na placa. Nos três
+inversores, o MAE foi de 0,0584 kW e o R² de 0,9757. O tempo médio de inferência
+foi de 991,9 µs.
 
-Referências usadas para escolher os hiperparâmetros: `docs/referencias.md` (Bengio, Masters &
-Luschi, Kingma & Ba, Prechelt, Huber e trabalhos de previsão solar).
+## Firmware e ensaio
 
----
+### Ambientes
 
-## 4. Firmware (`src/main.cpp`)
+| env | modelo | biblioteca | estado |
+|---|---|---|---|
+| `rf` | Random Forest com emlearn | `lib/knob-senses-rf` | atual |
+| `mlp-tflite` | MLP `int8` com TFLite Micro | `lib/knob-mlp-tflite` | caminho atual |
+| `mlp-ei` | MLP com SDK do Edge Impulse | `lib/knob-senses` | legado, mantido para comparação |
 
-O firmware é um **cliente de teste**: ele não lê sensores — pede a amostra ao servidor (§5)
-pela CDC do USB-Serial/JTAG (COM29, a porta "USB" nativa), roda a inferência e devolve a
-predição, com o log de execução na UART0 (CH343, COM28). O modelo é escolhido pelo **env do
-PlatformIO**, não por edição manual de include:
+O `src/main.cpp` escolhe o modelo por `-DMODEL_RF`, `-DMODEL_MLP` ou
+`-DMODEL_MLP_TFLITE`. O env `mlp-ei` usa o impulso v9 do Edge Impulse, cuja ordem
+de eixos e normalização não coincidem com o modelo local atual. Não use esse
+caminho em um ensaio novo sem reexportar o impulso e conferir o scaler.
 
-```cpp
-#if defined(MODEL_RF)
-#include "rf_model.h"
-typedef rf_result_t result_t;
-#elif defined(MODEL_MLP)
-#include "mlp_model.h"
-typedef ei_impulse_result_t result_t;
-#else
-#error "Nenhum modelo: use um env do platformio.ini (-e rf | -e mlp)"
-#endif
-```
+### Protocolo
 
-Cada env define `-DMODEL_*`, seu `build_src_filter` e seu `lib_ignore`; as flags específicas
-(o Edge Impulse, o `-Wa,-I` do `.incbin`) ficam no env de quem precisa. Upload, monitor e
-debug são comuns.
+O ensaio usa mensagens binárias little-endian sobre USB CDC Serial, em lotes:
 
-| env | header | `kSamples` | `kAxes` | `kFrameSize` | `kPeriodMs` | ritmo nominal |
-|---|---|---:|---:|---:|---:|---|
-| `rf` | `rf_model.h` | 1 | 3 | 3 | 10 ms | 100 inferências/s |
-| `mlp` | `mlp_model.h` | 1 | 3 | 3 | 1 ms | 1 000 inferências/s nominais; o ensaio dispensa o ritmo e anda na velocidade do handshake |
-
-`kAxes`, `kFrameSize` e `kPeriodMs` vêm dos headers do modelo (`KNOB_RF_N_FEATURES`
-e as macros `EI_CLASSIFIER_*`). Os comentários antigos do
-`include/mlp_model.h` ainda dizem 5/9/45/1000; os valores reais do v9 são **1/3/3/1** —
-confie nas macros.
-
-### Protocolo (CDC serial)
-
-A sessão começa com um **handshake de 1 byte**: o host manda o MAGIC, o firmware responde
-com o mesmo byte e só então o protocolo anda. O ROM bootloader escreve na CDC antes de nós,
-e o host descarta tudo até o MAGIC de volta — qualquer resíduo de boot fica fora do fluxo.
-O MAGIC tem duas variantes: **`0x52` (RESET)** — usada uma vez por usina — e **`0x4B`
-(RESUME)** — usada nas retomadas. Como o host reenvia o MAGIC até a resposta chegar, o
-firmware **drena a fila de recepção** depois de aceitá-lo: cada cópia extra envenenaria o
-primeiro lote da sessão. Depois do handshake, mensagens binárias little-endian, em LOTES:
-
-| mensagem | sentido | bytes |
+| mensagem | sentido | formato |
 |---|---|---|
-| lote de amostras | servidor → ESP32 | `\x01` + base u32 + `n` u32 + `n × 3` `float32` (≤ 777 B, **grandeza bruta**) |
-| lote de predições | ESP32 → servidor | `\x03` + base u32 + `n` u32 + `n ×` `float32` (kW) + `n ×` `u32` (tempo de inferência, µs) (≤ 521 B) |
-| fim do dataset | servidor → ESP32 | `\x01` + base u32 + `n = 0` |
+| handshake | host → ESP32 | `0x52` (RESET) ou `0x4B` (RESUME) |
+| lote de amostras | host → ESP32 | `0x01` + base u32 + n u32 + n × 3 `float32` |
+| lote de predições | ESP32 → host | `0x03` + base u32 + n u32 + n × `float32` + n × `uint32` (µs) |
+| fim do dataset | host → ESP32 | `0x01` + base u32 + n = 0 |
 
-**Por que lotes:** medido nesta bancada, o downlink (host → ESP) deste par de driver/placa
-tem soluços de ~2 s a cada dezenas de mensagens pequenas; com o protocolo linha a linha
-(duas transferências por linha), cada soluço envenenava a troca seguinte e o ensaio andava
-a ~2 linhas/s. Em lote, um par de transferências cobre até 64 linhas e um soluço custa **um
-reenvio do mesmo lote** — o lote é idempotente (reprocessar as mesmas amostras devolve as
-mesmas predições), e o firmware é **apátrida por lote**: quem controla o andamento é o
-servidor. O ensaio completo (4 042 linhas) roda em ~8 s.
+O cabeçalho tem nove bytes (tipo, base e contagem). O lote tem no máximo 64
+amostras. O firmware é apátrida por lote: em timeout, o host envia RESUME e
+retransmite o mesmo lote, que é idempotente. O timeout é de 2 s no firmware e
+5 s no servidor. Cada usina tem 4 042 linhas e roda em cerca de 8 s.
 
-Constantes no topo de `src/main.cpp`: `MSG_MAGIC`, `MSG_MAGIC_RESET`, `BATCH_MAX` (64) e
-`SERVER_TIMEOUT_S` (2 s por byte lido). O gancho de aquisição é a **`runInference()`**:
-hoje as amostras vêm do lote do servidor de teste; em campo é ali que entram os sensores
-da usina — o resto do pipeline não muda.
+### Servidor de teste
 
-### Comportamento do loop
+`notebooks/model_teste.ipynb` abre a CDC (`COM29`), serve o teste de 2025 na
+granularidade de 1 h e grava `results/ensaio/{inversor}_val.csv` e
+`results/ensaio/board_test.csv`. O notebook `notebooks/analise_ensaio.ipynb`
+gera `results/analise_final.md` e as figuras.
 
-- Sem gate de ritmo: o ensaio anda na velocidade dos lotes — o `kPeriodMs` dos headers é o
-  ritmo da operação em tempo real, não do ensaio. Após o fim do dataset (lote vazio) ou de
-  um lote falhado, o firmware se re-arma e aguarda o MAGIC da próxima sessão: as três usinas
-  rodam em sequência, sem reset manual.
-- Lote falhado conta em **falhas** (`g_dropouts`): o host **reenvia o mesmo lote** (nada se
-  perde nem duplica). Os prints de falha/volta são só nas transições de estado.
-- Erro de inferência é **fatal**: para de inferir (insistir vazaria a arena do TFLite a cada
-  segundo) — e imprime `ERRO FATAL na inferencia`.
-- O progresso sai a cada 10 lotes (média de ms/lote e de µs por inferência); o `heap_livre`
-  (maior bloco contíguo) continua disponível nos wrappers de impressão dos modelos.
-- O tempo de inferência é medido no firmware com `micros()` ao redor de `runInference()`:
-  cobre normalização, execução do modelo e pós-processamento, sem a comunicação serial. Ele
-  volta no lote de predições junto de cada amostra.
+O log tem uma linha por amostra (`sample, pred, real, err, inference_us,
+inversor, gap, gap_size`) e as métricas MAE, RMSE, R², viés, P90 e tempo de
+inferência. O MAPE ainda existe no código do servidor, mas não é usado nos
+resultados.
 
-### Gravar e monitorar
-
-```bash
-pio run -e rf -t upload   # -e rf | -e mlp — um env por modelo (platformio.ini)
-pio device monitor
-```
-
-O `platformio.ini` tem um `[env]` base (placa, memória, upload, debug, LDF) herdado por dois
-envs, um por modelo. `monitor_port`/`upload_port` estão fixos em **COM28** (UART/CH343); o
-debug usa o USB nativo (JTAG). Se trocar o cabo de porta, confira com `pio device list`.
-
----
-
-## 5. Servidor de teste (`notebooks/model_teste.ipynb`)
-
-É o **banco de comparação estimado × medido**: abre a porta CDC do USB-Serial/JTAG (COM29)
-e serve as linhas de **`data/splits/test.csv`** (hoje 4 039 linhas de `ifpee1` em 2025),
-endereçadas pelo `seq` do protocolo. As colunas de features vêm de `server.AXES`, que é um
-alias de `contract.RF_FEATURES`. O `server.check_axis_order()` compara essa ordem com a
-`normalizacao.json` da lib do RF, mas **o notebook atual não o chama**; rode-o manualmente
-antes do ensaio. Durante o ensaio, feche o OpenOCD: o COM29 é compartilhado com o JTAG.
-
-O laço vive em `models/src/common/server.py` (`server.serve_serial`):
-
-- o estado do ensaio é o **lote pendente**, não o meio: leitura exata que estoura o timeout
-  refaz o handshake RESUME e o host reenvia o MESMO lote (idempotente — reprocessar as
-  mesmas amostras devolve as mesmas predições);
-- a leitura tem timeout assimétrico: 2 s no firmware e 5 s no servidor (o cliente desiste
-  primeiro; o host reenvia o MAGIC até a resposta chegar);
-- o `serve_serial()` encerra cada usina com um **lote vazio** (count=0); o firmware se
-  re-arma e aguarda o RESET da próxima.
-
-O notebook roda um `serve_serial()` por inversor e grava o log em
-`results/ensaio/{inversor}_val.csv` (ex.: `results/ensaio/ifpee1_val.csv`); `paths.EVAL_LOG`
-(`results/ensaio/model_eval.csv`) é o default de `serve_serial()` quando chamado sem
-caminho. Cada predição confirmada vira uma linha
-`sample, real, pred, err, inferencia_us`, em que `inferencia_us` é o tempo medido na placa
-para aquela amostra. `PCA == 0` é label inválido: a linha fica no log, mas fora do erro
-(hoje são 3 linhas no teste). Ao final, o notebook grava
-`results/ensaio/metricas_ensaio.csv` e `.md` (total e por mês), os resumos de gaps e
-`results/ensaio/resumo_ensaio.md`, que reúne tudo. O mapa da pasta está na seção 6.
-
-O painel lê o `reply` da sessão ou, se a placa morrer no meio, os `ifpe*_val.csv` já gravados.
-Ele mostra a série diária real × predito, o dispersão predito × real colorido pelo erro e a
-tabela de métricas por mês, usando `server.eval_metrics`:
-
-| métrica | definição |
-|---|---|
-| `r2` | coeficiente de determinação |
-| `mae` | média de `abs(pred - real)` |
-| `rmse` | raiz da média dos quadrados |
-| `mape` | média de `abs(erro)/abs(real)` em % |
-| `p90` | percentil 90 do erro absoluto |
-| `vies` | média de `pred - real` |
-| `teto` / `no_teto` | maior predição e quantas linhas encostam nela |
-| `inf_us_media` / `inf_us_p90` | média e percentil 90 do tempo de inferência medido na placa (µs) |
-
-> Limitação conhecida: reiniciar o `serve_serial()` no meio de um ensaio **recomeça o log
-> vazio** e o firmware continua da `seq` dele — as linhas anteriores se perdem. Para recomeçar
-> do zero, suba o servidor e dê reset no ESP (a `seq` volta a 0; o que já estava logado volta
-> como duplicata e não é relogado).
-
-> O print `dados em ...data/processed` da célula de configuração é resquício do pipeline
-> antigo; a célula seguinte carrega `data.load_split("test")`, que lê `data/splits/test.csv`.
-
-No serial, a exclusividade do meio é natural: a porta COM **não admite duas aberturas** — não
-existe o risco clássico do TCP de dois servidores na mesma porta.
-
----
-
-## 6. Resultados (`results/`)
-
-Todos os notebooks gravam suas saídas em `results/`, para que o resultado fique legível
-fora do `.ipynb`: cada tabela vira `.csv` e `.md`, e cada figura é salva em
-`results/figuras/`. O `docs/figuras/` (de onde o `\graphicspath` do TCC lê) não é escrito
-pelos notebooks: quando a figura vai para o texto, a cópia é manual.
-Artefatos continuam onde estavam: `dist/` para modelos e `data/splits/` para os splits.
-
-| pasta | origem | conteúdo |
-|---|---|---|
-| `ensaio/` | `notebooks/model_teste.ipynb` | logs por inversor, métricas por período, validação dos gaps e `resumo_ensaio.md` |
-| `figuras/` | todos os notebooks | gráficos em PNG |
-| `dataset/` | `dataset_prep.ipynb`, `dataset_analysis.ipynb` | `splits_resumo.csv`, `correlacao.csv` |
-| `treino_rf/` | `treino_random_forest.ipynb` | métricas, varredura, configurações, importância e cruzada |
-| `treino_mlp/` | `treino_mlp.ipynb` | métricas, baseline, cruzada e histórico por granularidade |
-
-O ponto de entrada do ensaio é `results/ensaio/resumo_ensaio.md`; o índice completo da
-pasta está em `results/README.md`. Os helpers são `common.results.salvar_tabela`
-(CSV + Markdown) e `common.plots.salvar_figura` (`results/figuras/`).
-
----
-
-## 7. Apêndice — caminho Edge Impulse (v9)
-
-Projeto `1086855`, deploy **v9**, lib em `lib/knob-senses/` (SDK + modelo embutido, sem rede
-nem Python em runtime). O `library.json` dessa lib ainda descreve a **v5** ("5x9", "int8",
-"deploy version 5") — ele não acompanha o re-export. A verdade sobre o modelo está em
-`src/model-parameters/model_metadata.h`.
-
-### O que é o v9
-
-| Propriedade | Valor |
-|---|---|
-| Tipo | Regressão (1 saída, `classification[0].value`) |
-| Janela | **1 amostra × 3 eixos = 3 floats** (`EI_CLASSIFIER_DSP_INPUT_FRAME_SIZE`) |
-| Eixos | `ghit + jacques + temperatura_ambiente` (`EI_CLASSIFIER_FUSION_AXES_STRING`) |
-| Intervalo | `EI_CLASSIFIER_INTERVAL_MS` = **1 ms** |
-| Arena TFLite | **2 732 bytes** |
-| Quantização | entrada e saída **int8** |
-| Normalização | **standard scaler** embutido (`EI_CLASSIFIER_HAS_DATA_NORMALIZATION = 1`) |
-| Anomalia | não tem (`EI_ANOMALY_TYPE_UNKNOWN`) |
-
-O scaler em `model_variables.h` tem comprimento 3 (não 48): média
-`{470,1185, 39,0871, 26,8873}` e escala `{0,003470, 0,090084, 0,244926}`, na ordem dos eixos
-**ghit, jacques, temperatura_ambiente**.
-
-> ⚠️ **O impulso v9 não está alinhado com o modelo local atual.** O MLP do notebook treina
-> com **min-max** e na ordem `temperatura_ambiente, ghit, jacques`; o impulso embarcado
-> normaliza com outro método e em outra ordem, e a média de `ghit` do scaler (470) não bate
-> com a média do treino atual (5 425,79). Antes de confiar no `-e mlp` para um ensaio de
-> verdade, é preciso reexportar/retreinar o impulso no Studio com os dados e o contrato
-> atuais, e conferir eixos + scaler. O firmware entrega o frame bruto; quem normaliza é o
-> SDK do Edge Impulse.
-
-### Configuração de build (as duas primeiras não são óbvias)
-
-```ini
-lib_ldf_mode = deep+                 ; include por ARQUIVO, não por nome de lib
-build_flags = -DEI_PORTING_ESPRESSIF=0
-```
-
-E em `lib/knob-senses/library.json`: `"frameworks": "arduino"` (sem isso, o PlatformIO fareja
-mbed pela árvore de arquivos e **descarta a biblioteca em silêncio**). O export novo do Edge
-Impulse embute o `.tflite` via asm `.incbin`; o driver do gcc não repassa `-I` ao assembler,
-por isso o env `mlp` leva `-Wa,-I,lib/knob-senses/src`.
-
-### Regra de ouro do include
-
-`#include <edge-impulse-sdk/classifier/ei_run_classifier.h>` em **exatamente um `.cpp`** do
-projeto (o SDK é header-only com definições **não-`inline`**; dois `.cpp` → dezenas de
-`multiple definition`). Hoje quem inclui é o `src/mlp_model.cpp`; o `include/mlp_model.h`
-inclui só `ei_classifier_types.h`, que traz os tipos sem as implementações.
-
-### Fluxo mínimo
-
-```cpp
-float frame[EI_CLASSIFIER_DSP_INPUT_FRAME_SIZE];   // 3 floats
-signal_t signal;
-numpy::signal_from_buffer(frame, EI_CLASSIFIER_DSP_INPUT_FRAME_SIZE, &signal);
-ei_impulse_result_t result = { 0 };
-run_classifier(&signal, &result, false);
-// result.classification[0].value
-```
-
-### Modo contínuo
-
-Não use: no v9, `EI_CLASSIFIER_RAW_SAMPLE_COUNT = 1` e
-`EI_CLASSIFIER_SLICES_PER_MODEL_WINDOW = 4`, então `SLICE_SIZE = 1 / 4 = 0` (divisão inteira).
-O caminho suportado é uma chamada de `run_classifier()` por amostra.
-
-### Erros comuns
-
-| Código | Significado |
-|---|---|
-| `EI_IMPULSE_OK` (0) | Sucesso |
-| `-1` / `-24` | Formato/tamanho não bate com a entrada |
-| `-5` | Erro no bloco de DSP |
-| `-3` / `-22` | Erro na inferência TFLite |
-| `-6` / `-8` / `-11` | Falha de alocação (heap fragmentado, não falta de RAM — a arena tem 2,7 KB) |
-| `-20` | Modelo descontinuado — re-exporte do Studio |
-| `-30` | Erro na normalização de dados |
-
----
-
-## 8. Pegadinhas (e como cada uma se manifesta)
+### Notas de firmware
 
 | Sintoma | Causa | Solução |
 |---|---|---|
-| `No such file or directory` num header que existe | `lib_ldf_mode` no padrão `chain` | `lib_ldf_mode = deep+` |
-| A biblioteca some do build, sem aviso | `library.json` sem `"frameworks": "arduino"` | Declare o framework |
-| `multiple definition` de dezenas de símbolos | `ei_run_classifier.h` em mais de um `.cpp` | Inclua em um só (wrapper) |
-| `multiple definition of 'ei_printf'` | Duas camadas de portabilidade ativas | `-DEI_PORTING_ESPRESSIF=0` |
-| **Predição colapsa num valor fixo** | dado chegou em z-score e a lib normalizou de novo | mande **grandeza bruta** ao RF; nunca desnormalize no caminho |
-| Previsão variando com viés, sem erro nenhum | ordem de features trocada (falha silenciosa) | conferir `KNOB_RF_ORDEM` × `AXES` do servidor × `FEATURES` do notebook |
-| MLP com saída sem sentido | impulso v9 usa outra ordem e outro scaler | §6 — reexportar no Studio e conferir eixos + scaler |
-| `PCA == 0` entra como label | `0` é sentinela de faltante | o servidor já exclui; nos treinos, confira a fração de zeros |
-| Erro do modelo inflado no teste | `PCA == 0` entrou como label | exclua (o servidor faz isso) |
-| Porta serial ocupada no ensaio | outra abertura do COM29 (OpenOCD, monitor) | feche o OpenOCD; a porta COM não admite duas aberturas |
-| Diferença de 1 ULP ao comparar CSVs | o parser de CSV do pandas não é o inverso exato do `to_csv` | compare **bytes** (`Path.read_bytes()`), não floats |
-| Notebook não importa `common` | kernel `python3` caindo no Python do ESP-IDF | use o kernel `knob-senses` ou `sys.path.insert` da primeira célula |
+| header não encontrado | `lib_ldf_mode` no padrão `chain` | use `lib_ldf_mode = deep+` |
+| biblioteca some do build | `library.json` sem `"frameworks": "arduino"` | declare o framework |
+| `multiple definition` no Edge Impulse | `ei_run_classifier.h` em mais de um `.cpp` | inclua em um único wrapper |
+| predição colapsa num valor fixo | dado chegou em z-score e a lib normalizou de novo | mande grandeza bruta ao RF |
+| ordem de features trocada | falha silenciosa | confira `contract.RF_FEATURES` e `KNOB_RF_ORDEM` |
+| porta serial ocupada | OpenOCD ou monitor aberto | feche o outro acesso ao COM |
+| notebook não importa `common` | kernel caindo no Python do ESP-IDF | use o kernel `knob-senses` |
 
----
+## Resultados
 
-## 9. Mapa de arquivos
+As tabelas e figuras dos resultados são geradas pelos notebooks e copiadas para
+`docs/figuras/` quando necessário. Os arquivos de referência são:
+
+- `results/analise_final.md`: série, métricas por inversor, lacunas, tempo de
+  inferência e figuras.
+- `results/treino_mlp/metricas_mlp.md`: métricas do MLP nas quatro resoluções.
+- `results/treino_rf/metricas_rf.md`: métricas do RF e da regressão linear.
+- `results/ensaio/`: logs por inversor e métricas do servidor; a execução final
+  de 12 126 registros está consolidada em `results/analise_final.md` e
+  `results/ensaio/board_test.csv`.
+
+### Lacunas artificiais
+
+Foram inseridos 18 blocos, seis por inversor, com durações de 6 h, 24 h, 3 d e
+10 d, totalizando 551 observações. O MAE dentro das lacunas foi de 0,0555 kW,
+próximo ao de fora (0,0586 kW). A interpolação linear entre as extremidades,
+possível apenas após a retomada da telemetria, teve MAE de 0,6008 kW. O erro
+agregado não cresceu de forma monotônica com a duração: foi maior em 6 h
+(0,0919 kW) e menor em 3 d (0,0480 kW). O ensaio não isola efeitos causais; a
+leitura é descritiva.
+
+## Limitações e pendências
+
+- A validação em campo permanece pendente: o ensaio reproduz dados históricos
+  enviados pelo computador, sem aquisição autônoma na planta.
+- O treinamento e a calibração usaram apenas E1; E2 e E3 avaliam transferência
+  na mesma planta, não generalização para outras plantas ou fabricantes.
+- As observações em saturação foram excluídas; as métricas globais podem ser
+  otimistas nesse regime, cujo erro não foi medido.
+- O RF não teve erro medido no ensaio embarcado; os resultados de placa se
+  referem ao MLP.
+- A calibração de viés é uma constante por modelo e granularidade; o viés
+  condicional por faixa de potência não foi analisado.
+- O env `mlp-ei` é legado e não está alinhado com o modelo local; a pipeline
+  atual usa `mlp-tflite`.
+- O servidor ainda calcula MAPE, mas ele não é usado nos resultados.
+- O `server.check_axis_order()` existe, mas não é chamado automaticamente pelo
+  notebook de ensaio; rode-o à mão antes de transmitir.
+
+## Mapa de arquivos
 
 ```
-├── models/src/common/      contrato, dados, caminhos, métricas, servidor, verificação,
-│                           plots e templates
-├── models/src/rf/          treino do Random Forest e geração da lib C
-├── models/src/mlp/         MLP (Keras): export para o Edge Impulse
-├── models/tests/           checks locais: layout, dados, plots e MLP
-├── src/
-│   ├── main.cpp            cliente de teste (CDC serial) + seleção do modelo pelo env (-DMODEL_*)
-│   ├── rf_model.cpp        wrapper do RF (pca_prever + impressão)
-│   └── mlp_model.cpp       wrapper do EI (run_classifier + impressão)
-├── include/
-│   ├── rf_model.h          kSamples/kAxes/kFrameSize/kPeriodMs do RF
-│   └── mlp_model.h         constantes derivadas das macros do EI
-├── lib/
-│   ├── knob-senses/        SDK Edge Impulse + modelo v9 (não editar)
-│   └── knob-senses-rf/     RF gerado pelo notebook (não editar src/)
-├── notebooks/
-│   ├── dataset_prep.ipynb      bruto -> filtros -> 1 h -> splits (tudo num notebook)
-│   ├── dataset_analysis.ipynb  EDA + eficiência (PCA/ghit por mês — o diagnóstico)
-│   ├── treino_random_forest.ipynb  treina e gera os joblibs do RF
-│   ├── treino_mlp.ipynb            treina o MLP, salva o `.keras` e avalia no teste
-│   └── model_teste.ipynb       servidor de teste + painel + tabela de métricas
-├── utils/                  scripts de apoio (export EI, lib do RF, quantizações, verificação)
-├── data/
-│   ├── raw/                CSVs brutos por estação-ano (5 min); o prep lê só ifpee*
-│   ├── splits/             train/calibration/test + cópias 2025 por inversor
-│   ├── splited/            pasta vazia legada — não usar
-│   ├── modelo_rf/          harness nativo de verificação do C gerado (scratch)
-│   └── modelo_exportado/   pasta vazia legada — o destino atual do MLP é dist/
-├── dist/                   export do MLP (SavedModel/zip/tflite/npy/json; gitignored)
-├── results/                saídas legíveis dos notebooks (CSV/Markdown/PNG); ver results/README.md
-├── docs/referencias.md     referências dos hiperparâmetros do MLP
-├── docs/superpowers/       specs e planos (gitignored)
-└── platformio.ini          um env por modelo; upload/monitor COM28; flags do EI
+docs/figuras/                 figuras dos resultados
+notebooks/
+  dataset_prep.ipynb          filtros, agregação e splits
+  dataset_analysis.ipynb      análise exploratória e eficiência
+  treino_random_forest.ipynb  treino e geração da lib C do RF
+  treino_mlp.ipynb            treino e exportação do MLP
+  model_teste.ipynb           servidor de ensaio
+  analise_ensaio.ipynb        análise final e figuras
+models/src/
+  common/                     contrato, dados, paths, métricas, servidor, plots e verificação
+  rf/                         treino e geração do RF
+  mlp/                        MLP Keras e exportação
+src/
+  main.cpp                    cliente de ensaio e seleção do modelo
+  rf_model.cpp                wrapper do RF
+  mlp_model.cpp               wrapper do Edge Impulse (legado)
+  mlp_model_tflite.cpp        wrapper do TFLite Micro
+include/                      headers dos modelos
+lib/
+  knob-senses-rf/             RF gerado pelo notebook
+  knob-mlp-tflite/            modelo TFLite Micro embutido
+  knob-senses/                Edge Impulse legado
+data/
+  raw/                        CSVs brutos
+  splits/                     treino, calibração e teste por frequência
+dist/                         modelos e transformações por granularidade
+results/                      tabelas, figuras e logs
+utils/                        scripts de exportação, quantização e verificação
+platformio.ini                ambientes rf, mlp-tflite e mlp-ei
 ```
-
-### Estado
-
-Métricas registradas no split de teste atual (2025, `ifpee1`; MAE/RMSE em kW):
-
-| modelo | MAE | RMSE | R² | viés | observação |
-|---|---:|---:|---:|---:|---|
-| média do treino | 0,4291 | 0,4967 | ≈0 | +0,0243 | linha de base |
-| Random Forest | **0,0681** | **0,0876** | **0,9688** | +0,0079 | lib entregue; calibrado em 2024H2 |
-| MLP (Keras) | **0,0604** | **0,0753** | **0,9770** | +0,0032 | checkpoint local; Box-Cox + calibração |
-
-Os artefatos em `.pio/build/` foram gerados em datas e revisões diferentes
-(`rf` em 2026-11-03, `mlp` em 2026-10-12) e não são comparáveis entre si. Para medir o build
-atual, rode `pio run -e rf` ou `pio run -e mlp` e veja o resumo de RAM/flash do PlatformIO.
-
-### Pendências conhecidas
-
-- **MLP embarcado**: o impulso v9 (`lib/knob-senses/`) tem eixos e scaler diferentes do modelo
-  local; reexportar/retreinar no Studio e conferir a ordem antes do ensaio na placa.
-- **MLP local**: o notebook salva em `dist/`, mas o output antigo ainda imprime
-  `data/modelo_exportado/`; o `mlp.export()` não é chamado por nenhuma célula.
-- **RF gerado**: o `README.md`/`library.json` da lib não fixam mais um tamanho de flash; meça
-  no objeto com a célula xtensa. O header agora declara 6 árvores/folha 400, igual ao notebook.
-- **Servidor**: o print `DATA_SOURCE` diz `data/processed`, mas o notebook carrega
-  `data/splits/test.csv`; e o `server.check_axis_order()` não é chamado pelo notebook.
-- **Docstrings/comentários**: o `include/mlp_model.h` ainda comenta 5/9/45/1000. Os valores
-  reais são 1/3/3/1.
-- **Split**: a fonte de verdade é o `dataset_prep.ipynb` (`train`/`calibration`/`test`).
